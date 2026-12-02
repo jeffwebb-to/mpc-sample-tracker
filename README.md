@@ -1,11 +1,15 @@
-# MPCTRACKER
+<div align="center">
 
-A pattern tracker for the Akai MPC Sample, run from an SD card.
+<img src=".github/mpctracker_logo.svg" alt="MPC Tracker" width="800">
+
+**A pattern tracker for the Akai MPC Sample, run from an SD card**
 
 ![Release](https://img.shields.io/github/v/release/jeffwebb-to/mpc-sample-tracker)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 ![Platform: Akai MPC Sample](https://img.shields.io/badge/platform-Akai%20MPC%20Sample-555)
 ![Firmware: 1.3.0.12](https://img.shields.io/badge/firmware-1.3.0.12-555)
+
+</div>
 
 <p align="center">
   <img src="docs/screenshots/pattern.png" width="320" alt="The pattern screen">
