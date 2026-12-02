@@ -54,7 +54,7 @@ to keep.
 
 ## Installing
 
-Download `mpctracker-v0.1.0-sd-card.zip` from the
+Download `mpctracker-v0.1.1-sd-card.zip` from the
 [latest release](https://github.com/jeffwebb-to/mpc-sample-tracker/releases/latest), or build the
 package yourself as described under [Building](#building). Either way you end up with the same
 `autorun` and `tracker` folders.

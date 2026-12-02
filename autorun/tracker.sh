@@ -5,8 +5,15 @@
 # app when the tracker exits, however it exits. Songs and samples stay on the card in
 # tracker/. Card out + power-cycle = stock.
 set -eu
-D=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)       # .../autorun on the card (the path has a space on the device)
-CARD=$(dirname -- "$D")
+D=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)    # .../autorun on the card (the path has a space on the device)
+# The card is the longest mount point that holds this folder. That is the parent of autorun/
+# normally, and still the card root when a boot menu such as SampleBoot starts us from
+# autorun/mods/<name>/. /proc/mounts writes space, tab, newline and backslash as octal escapes.
+CARD=$(TRACKER_DIR="$D" awk 'BEGIN { d = ENVIRON["TRACKER_DIR"] "/" }
+    { m = $2; gsub(/\\040/, " ", m); gsub(/\\011/, "\t", m); gsub(/\\012/, "\n", m); gsub(/\\134/, "\\", m) }
+    m != "/" && index(d, m "/") == 1 && length(m) > n { n = length(m); c = m }
+    END { print c }' /proc/mounts 2>/dev/null) || CARD=
+[ -n "$CARD" ] || CARD=$(dirname -- "$D")
 RUN=/run/tracker
 LOG=/run/tracker.log
 

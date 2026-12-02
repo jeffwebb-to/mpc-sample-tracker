@@ -7,7 +7,8 @@
  *          on the panel and sends only the bands of rows that differ.
  * Surface: raw MIDI device of the card whose id contains "Surface". Pads are on channel 10,
  *          buttons and knobs on channel 1. Pad colours are SysEx, button LEDs are CCs.
- * Audio:   the I2S card's PCM device, S32_LE 44.1 kHz, written from a SCHED_FIFO thread.
+ * Audio:   the I2S card's PCM device, S32_LE 44.1 kHz, written from a SCHED_FIFO thread. A
+ *          second thread follows the PHONES and AUDIO OUT sockets and switches the speaker.
  *
  * MIT licence, see LICENSE.
  */
@@ -18,8 +19,10 @@
 #include <sched.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -333,6 +336,94 @@ static void *audio_main(void *arg)
 
 unsigned aud_underruns(void) { return underruns; }
 
+/* The kernel reports the PHONES and AUDIO OUT sockets as the card controls "Headphones Jack" and
+ * "Line Out Jack" (GPIO interrupts with a 150 ms debounce) but never touches the speaker itself.
+ * The stock app switches "Builtin Speaker Switch" from its JackDetect thread, and with it stopped
+ * we do the same: the speaker plays only while neither socket has a plug in it. The thread sleeps
+ * in poll() on the control device and wakes on the kernel's change event, so there is no polling
+ * delay. */
+static int ctl_fd = -1, jack_wake = -1;
+static pthread_t jack_thread;
+
+static int ctl_get(int iface, const char *name, long *out)
+{
+    struct snd_ctl_elem_value v; memset(&v, 0, sizeof v);
+    v.id.iface = iface; snprintf((char *)v.id.name, sizeof v.id.name, "%s", name);
+    if (ioctl(ctl_fd, SNDRV_CTL_IOCTL_ELEM_READ, &v) < 0) return -1;
+    *out = v.value.integer.value[0];
+    return 0;
+}
+
+static void speaker_update(void)
+{
+    long hp = 0, out = 0, spk;
+    if (ctl_get(SNDRV_CTL_ELEM_IFACE_CARD, "Headphones Jack", &hp) < 0) hp = 0;
+    if (ctl_get(SNDRV_CTL_ELEM_IFACE_CARD, "Line Out Jack", &out) < 0) out = 0;
+    long want = !hp && !out;
+    if (ctl_get(SNDRV_CTL_ELEM_IFACE_MIXER, "Builtin Speaker Switch", &spk) < 0 || spk == want) return;
+    struct snd_ctl_elem_value v; memset(&v, 0, sizeof v);
+    v.id.iface = SNDRV_CTL_ELEM_IFACE_MIXER; snprintf((char *)v.id.name, sizeof v.id.name, "Builtin Speaker Switch");
+    v.value.integer.value[0] = want;
+    if (ioctl(ctl_fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &v) < 0) { hw_log("speaker switch: %s", strerror(errno)); return; }
+    hw_log("speaker %s (phones %s, audio out %s)", want ? "on" : "off", hp ? "in" : "out", out ? "in" : "out");
+}
+
+static void *jack_main(void *arg)
+{
+    (void)arg;
+    struct pollfd pf[2] = { { .fd = ctl_fd, .events = POLLIN }, { .fd = jack_wake, .events = POLLIN } };
+    for (;;) {
+        if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; hw_log("jack poll: %s", strerror(errno)); break; }
+        if (pf[1].revents) break;
+        if (pf[0].revents & (POLLERR | POLLHUP | POLLNVAL)) { hw_log("jack events stopped"); break; }
+        /* any value change re-reads both sockets; our own speaker write comes back as one no-op event */
+        struct snd_ctl_event ev[16]; ssize_t r; int changed = 0;
+        while ((r = read(ctl_fd, ev, sizeof ev)) > 0)
+            for (size_t i = 0; i < (size_t)r / sizeof ev[0]; i++)
+                if (ev[i].type == SNDRV_CTL_EVENT_ELEM && ev[i].data.elem.mask != SNDRV_CTL_EVENT_MASK_REMOVE &&
+                    (ev[i].data.elem.mask & SNDRV_CTL_EVENT_MASK_VALUE)) changed = 1;
+        if (r < 0 && errno != EAGAIN && errno != EINTR) { hw_log("jack read: %s", strerror(errno)); break; }
+        if (changed) speaker_update();
+    }
+    return NULL;
+}
+
+static void jack_open(int card)
+{
+    char p[32]; snprintf(p, sizeof p, "/dev/snd/controlC%d", card);
+    ctl_fd = open(p, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+    if (ctl_fd < 0) { hw_log("%s: %s", p, strerror(errno)); return; }
+    long spk;
+    if (ctl_get(SNDRV_CTL_ELEM_IFACE_MIXER, "Builtin Speaker Switch", &spk) < 0) {
+        hw_log("no speaker switch, not following the jacks");     /* the emulator's loopback card */
+        close(ctl_fd); ctl_fd = -1; return;
+    }
+    /* subscribe before the first read, so a plug that moves in between still raises an event */
+    int on = 1;
+    if (ioctl(ctl_fd, SNDRV_CTL_IOCTL_SUBSCRIBE_EVENTS, &on) < 0) {
+        hw_log("jack events: %s, setting the speaker once", strerror(errno));
+        speaker_update(); close(ctl_fd); ctl_fd = -1; return;
+    }
+    speaker_update();
+    jack_wake = eventfd(0, EFD_CLOEXEC);
+    int err = jack_wake < 0 ? errno : pthread_create(&jack_thread, NULL, jack_main, NULL);
+    if (err) {
+        hw_log("jack thread: %s", strerror(err));
+        if (jack_wake >= 0) close(jack_wake);
+        jack_wake = -1; close(ctl_fd); ctl_fd = -1;
+    }
+}
+
+static void jack_close(void)
+{
+    if (jack_wake < 0) return;
+    uint64_t one = 1;
+    if (write(jack_wake, &one, sizeof one) < 0) {}
+    pthread_join(jack_thread, NULL);
+    close(jack_wake); jack_wake = -1;
+    close(ctl_fd); ctl_fd = -1;
+}
+
 int aud_open(void (*render)(float *, int))
 {
     render_cb = render;
@@ -360,30 +451,16 @@ int aud_open(void (*render)(float *, int))
         }
     if (!ok) { hw_log("pcm hw_params: %s", strerror(errno)); close(pcm_fd); pcm_fd = -1; return -1; }
     if (ioctl(pcm_fd, SNDRV_PCM_IOCTL_PREPARE) < 0) { hw_log("pcm prepare: %s", strerror(errno)); close(pcm_fd); pcm_fd = -1; return -1; }
-    /* the stock app may switch the speaker off when it stops; switch it on if no headphones are in */
-    snprintf(p, sizeof p, "/dev/snd/controlC%d", card);
-    int ctl = open(p, O_RDWR | O_CLOEXEC);
-    if (ctl >= 0) {
-        struct snd_ctl_elem_value v; long spk = -1, hp = -1;
-        memset(&v, 0, sizeof v); v.id.iface = SNDRV_CTL_ELEM_IFACE_MIXER; strcpy((char *)v.id.name, "Builtin Speaker Switch");
-        if (ioctl(ctl, SNDRV_CTL_IOCTL_ELEM_READ, &v) == 0) spk = v.value.integer.value[0];
-        memset(&v, 0, sizeof v); v.id.iface = SNDRV_CTL_ELEM_IFACE_CARD; strcpy((char *)v.id.name, "Headphones Jack");
-        if (ioctl(ctl, SNDRV_CTL_IOCTL_ELEM_READ, &v) == 0) hp = v.value.integer.value[0];
-        if (spk == 0 && hp == 0) {
-            memset(&v, 0, sizeof v); v.id.iface = SNDRV_CTL_ELEM_IFACE_MIXER; strcpy((char *)v.id.name, "Builtin Speaker Switch");
-            v.value.integer.value[0] = 1;
-            if (ioctl(ctl, SNDRV_CTL_IOCTL_ELEM_WRITE, &v) == 0) hw_log("speaker switched on");
-        }
-        close(ctl);
-    }
     hw_log("audio pcmC%dD0p: S32_LE %dch %d Hz, period %d x %d", card, pcm_channels, RATE, period, nperiods);
     audio_quit = 0;
     if (pthread_create(&audio_thread, NULL, audio_main, NULL) != 0) { close(pcm_fd); pcm_fd = -1; return -1; }
+    jack_open(card);
     return 0;
 }
 
 void aud_close(void)
 {
+    jack_close();
     if (pcm_fd < 0) return;
     audio_quit = 1;
     pthread_join(audio_thread, NULL);
