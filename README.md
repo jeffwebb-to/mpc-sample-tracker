@@ -2,7 +2,7 @@
 
 <img src=".github/mpctracker_logo.svg" alt="MPC Tracker" width="800">
 
-**A pattern tracker for the Akai MPC Sample, run from an SD card**
+**A MOD tracker for the Akai MPC Sample, run from an SD card**
 
 ![Release](https://img.shields.io/github/v/release/jeffwebb-to/mpc-sample-tracker)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
